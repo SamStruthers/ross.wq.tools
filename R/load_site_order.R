@@ -51,7 +51,7 @@ load_site_order <- function(file_path){
     stop(paste0("Site order file not found at path: ", file_path))
   }
   # Check file extension
-  file_ext <- stringr::str_split_i(file_path, "\\.", 2)
+  file_ext <- tolower(tools::file_ext(file_path))
   if(!(file_ext %in% c("yaml", "yml", "csv"))){
     stop("Site order file must be a YAML (.yaml/.yml) or CSV (.csv) file.")
   }

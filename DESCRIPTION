@@ -21,6 +21,7 @@ Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 Imports:
     arrow,
+    cli,
     data.table,
     dplyr,
     groupdata2,
@@ -34,11 +35,11 @@ Imports:
     readr,
     readxl,
     rlang,
-    slider,
     stats,
     stringr,
     tibble,
     tidyr,
+    tools,
     xml2,
     yaml,
     zoo

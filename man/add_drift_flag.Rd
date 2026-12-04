@@ -7,7 +7,8 @@
 add_drift_flag(df)
 }
 \arguments{
-\item{df}{A data frame containing water quality measurements. Must include columns:
+\item{df}{A data frame containing water quality measurements for a single
+site-parameter, sorted by \code{DT_round}. Must include columns:
 \itemize{
 \item \code{parameter}: The measurement type (function checks if it's an optical parameter)
 \item \code{mean}: The calculated mean value of measurements
@@ -27,7 +28,6 @@ unlikely to represent natural environmental conditions.
 
 The function only processes optical parameters prone to biofouling:
 \itemize{
-\item FDOM Fluorescence
 \item Turbidity
 \item Chl-a Fluorescence
 }
@@ -35,18 +35,62 @@ The function only processes optical parameters prone to biofouling:
 For other parameters, the function returns the dataframe unchanged.
 }
 \details{
-This function checks for drift in 4 rolling windows and assigns a drift flag if any of these
-rolling windows has a linear relationship with an R-squared value >= 0.6 for at least 1 day. The four rolling windows are:
+\subsection{The procedure}{
+
+The data are first split into visit groups: a new group starts at every
+site visit (a \code{flag} containing "site visit" or "sv"). Cleaning resets
+biofouling, so no window is allowed to reach across a visit.
+
+Within each visit group, for every timestamp, a straight line
+(\verb{mean ~ position in window}) is fitted in four rolling time windows:
 \enumerate{
-\item 1-day window aligned to the right
-\item 1-day window centered
-\item 3-day window aligned to the right
-\item 3-day window centered
+\item 1-day window aligned to the right (the previous 1440 minutes)
+\item 1-day window centered (720 minutes either side)
+\item 3-day window aligned to the right (the previous 4320 minutes)
+\item 3-day window centered (2160 minutes either side)
 }
 
-These windows are calculated using the \code{slider} package to efficiently compute rolling statistics.
-The windows are also broken up by site visits when a sensor is cleaned as we know that sensor biofouling is
-typically reset/stopped from a cleaning visit
+Windows are defined by time (\code{DT_round}), not by a count of rows, so a gap
+in the data shortens a window rather than stretching it further back. Near
+the start or end of a visit group the windows are partial.
+
+Each window gets the R-squared of its line, or 0 when the window has fewer
+than 10 points, fewer than 90\% non-missing values, or a slope of zero or
+below (only upward trends are drift). The largest of the four R-squared
+values is kept for each timestamp. A timestamp is flagged "drift" when the
+average of that value over the previous day is 0.5 or more, i.e. the data
+have followed a steady upward line for about a day.
+}
+
+\subsection{How it is calculated}{
+
+The previous version of this function computed each window with
+\code{slider::slide_index_dbl()} and fitted every line with \code{\link[stats:lm]{stats::lm()}}. That
+is four model fits per timestamp, around 140,000 calls to \code{lm()} for a year
+of 15-minute data, and it made this the slowest flag in the package.
+
+The current version follows exactly the same procedure, with the same
+windows, rules and threshold, but computes it faster. A straight-line fit
+only depends on six sums over the window: the number of points \code{n} and the
+sums of \code{x}, \code{y}, \code{x^2}, \code{y^2} and \code{x*y}:
+
+\deqn{slope = \frac{n\sum xy - \sum x \sum y}{n\sum x^2 - (\sum x)^2}}{slope = (n*Sxy - Sx*Sy) / (n*Sxx - Sx^2)}
+\deqn{R^2 = \frac{(n\sum xy - \sum x \sum y)^2}{(n\sum x^2 - (\sum x)^2)(n\sum y^2 - (\sum y)^2)}}{R^2 = (n*Sxy - Sx*Sy)^2 / ((n*Sxx - Sx^2) * (n*Syy - Sy^2))}
+
+The sum over any window can be read off a cumulative sum with one
+subtraction (\code{sum(v[a:b]) = cumsum(v)[b] - cumsum(v)[a - 1]}), and the first
+and last row of every time window are found at once with \code{\link[=findInterval]{findInterval()}}
+on \code{DT_round}. So the function takes six cumulative sums per visit group and
+calculates every window's slope and R-squared in a few vectorised steps,
+instead of fitting a model for each one. Missing values are left out of the
+sums, as \code{lm(na.action = na.omit)} did, and \code{x} is the row position, as
+\code{seq_along()} was in the \code{lm()} formula.
+
+On a year of 15-minute turbidity at one site this gives the same flags as
+the previous version in a fraction of a second rather than about 15
+seconds. \code{tests/testthat/test-add_drift_flag.R} checks the output against
+the previous version on that data.
+}
 }
 \examples{
 # Examples are temporarily disabled
