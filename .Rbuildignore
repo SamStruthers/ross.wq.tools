@@ -15,3 +15,4 @@ inst/threshold_example
 ^\.vscode$
 ^\.positai$
 ^\.DS_Store$
+^vignettes/articles$

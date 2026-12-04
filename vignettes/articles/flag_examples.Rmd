@@ -1,0 +1,418 @@
+---
+title: "Flag Examples"
+author: "Radical Open Science Syndicate"
+output:
+  rmarkdown::html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+editor_options:
+  markdown:
+    wrap: 80
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  dev = "ragg_png",   # renders the Roboto font used in ROSS plots
+  fig.width = 9,
+  fig.height = 5.5,
+  dpi = 110
+)
+```
+
+```{css, echo = FALSE}
+details {
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  padding: 0.25em 0.75em;
+  margin: 1em 0;
+}
+summary {
+  cursor: pointer;
+  font-weight: bold;
+  padding: 0.25em 0;
+}
+details[open] > summary {
+  border-bottom: 1px solid #eee;
+  margin-bottom: 0.5em;
+}
+```
+
+This page shows each QAQC flag on real data from the example dataset, so you
+can see what it catches and why it is useful. Open a flag below to see its
+example. For how to apply the flags, see the *Applying QAQC Flags* vignette.
+
+## Reading the plots
+
+Each plot shows `mean` over time, with one panel per parameter (rows) and site
+(columns).
+
+- **Pink** points carry the flag being shown.
+- **Grey** points carry some other flag.
+- **Blue** points are unflagged.
+
+## The data
+
+The examples use the 2024 and 2025 example data (see *Applying QAQC Flags* for
+the source and citation), flagged with every flag the data support. This chunk
+is cached, so it only runs the first time the page is built (a few minutes).
+
+```{r flag-data, cache = TRUE, results = "hide"}
+library(ross.wq.tools)
+library(tidyverse)
+library(arrow)
+
+# Internal plotting helper
+plot_flag_example <- ross.wq.tools:::plot_flag_example
+
+example_dir <- system.file("orchestrator_example", package = "ross.wq.tools")
+
+read_example_sensor_data <- function(year) {
+  read_parquet(file.path(example_dir, paste0("CSU_ROSS_", year, "_raw_subset.parquet"))) %>%
+    select(DT_round = DateTime_UTC, site, parameter, units, mean = value_raw) %>%
+    distinct()
+}
+
+read_example_field_notes <- function(year) {
+  read_csv(file.path(example_dir, paste0("CSU_ROSS_sensor_field_notes_", year, "_subset.csv")),
+           show_col_types = FALSE, guess_max = 10000) %>%
+    rename(DT_round = DateTime_UTC) %>%
+    mutate(DT_join = as.character(DT_round),
+           last_site_visit = DT_round)
+}
+
+threshold_table <- read_csv(
+  system.file("qaqc_files", "seasonal_thresholds_virridy.csv", package = "ross.wq.tools"),
+  show_col_types = FALSE
+) %>%
+  fix_site_names()
+
+flag_year <- function(year) {
+  apply_qaqc_flags(
+    sensor_data = read_example_sensor_data(year),
+    flags = "all",
+    field_notes = read_example_field_notes(year),
+    threshold_table = threshold_table,
+    flag_options = list(unsubmerged = list(method = "depth_sc")),
+    on_missing = "skip"
+  )
+}
+
+flagged_2024 <- flag_year(2024)
+flagged_2025 <- flag_year(2025)
+```
+
+## Adding an example
+
+Each flag below has a chunk with `eval = FALSE`. To fill one in, set the
+arguments, then change the chunk to `eval = TRUE`:
+
+```{r, eval = FALSE}
+plot_flag_example(
+  flagged_2025,                           # or flagged_2024
+  sites = c("bellvue", "elc"),            # facet columns, in this order
+  parameters = c("Turbidity", "Depth"),   # facet rows, in this order
+  start_dt = "2025-07-01",                # "YYYY-MM-DD" or "YYYY-MM-DD HH:MM"
+  end_dt = "2025-07-08",
+  flag = "drift",                         # flag text exactly as in the data
+  title = "Drift: biofouling on the turbidity sensor",
+  tz = "America/Denver"                   # time zone for the dates and x axis
+)
+```
+
+`flag` is matched against each `;`-separated entry in the `flag`, `mal_flag`
+and `depth_change` columns (and `auto_flag` after `network_check()`). Pass a
+vector, such as `c("outside of seasonal range", "slope violation")`, to
+highlight several.
+
+# Flags
+
+<details>
+<summary>Field notes: `sonde not employed`, `site visit`, `sv window`</summary>
+
+Marks periods when the sonde was out of the water, each field visit, and a
+window from 15 minutes before to 60 minutes after each visit.
+
+<!-- TODO: describe why this example is useful -->
+
+```{r field-notes, eval = FALSE}
+plot_flag_example(
+  flagged_2025,
+  sites = "TODO",
+  parameters = "TODO",
+  start_dt = "TODO",
+  end_dt = "TODO",
+  flag = c("site visit", "sv window"),
+  title = "Field notes: site visit"
+)
+```
+
+</details>
+
+<details>
+<summary>Missing: `missing data`</summary>
+
+Marks timestamps where `mean` is NA.
+
+<!-- TODO: describe why this example is useful -->
+
+```{r missing, eval = FALSE}
+plot_flag_example(
+  flagged_2025,
+  sites = "TODO",
+  parameters = "TODO",
+  start_dt = "TODO",
+  end_dt = "TODO",
+  flag = "missing data",
+  title = "Missing data"
+)
+```
+
+</details>
+
+<details>
+<summary>Repeat: `repeated value`</summary>
+
+Flags a reading identical to the reading before or after it.
+
+<!-- TODO: describe why this example is useful -->
+
+```{r repeat, eval = FALSE}
+plot_flag_example(
+  flagged_2025,
+  sites = "TODO",
+  parameters = "TODO",
+  start_dt = "TODO",
+  end_dt = "TODO",
+  flag = "repeated value",
+  title = "Repeated values"
+)
+```
+
+</details>
+
+<details>
+<summary>Depth shift: `sonde moved`</summary>
+
+Marks timestamps when the sonde was physically moved in its housing. This flag
+is written to the `depth_change` column.
+
+<!-- TODO: describe why this example is useful -->
+
+```{r depth-shift, eval = FALSE}
+plot_flag_example(
+  flagged_2025,
+  sites = "TODO",
+  parameters = "Depth",
+  start_dt = "TODO",
+  end_dt = "TODO",
+  flag = "sonde moved",
+  title = "Depth shift: sonde moved"
+)
+```
+
+</details>
+
+<details>
+<summary>Drift: `drift`</summary>
+
+Flags periods with a steady upward linear trend (rolling 1-day and 3-day
+windows, reset at site visits), typical of biofouling. Turbidity and Chl-a
+only.
+
+<!-- TODO: describe why this example is useful -->
+
+```{r drift, eval = FALSE}
+plot_flag_example(
+  flagged_2025,
+  sites = "TODO",
+  parameters = "Turbidity",
+  start_dt = "TODO",
+  end_dt = "TODO",
+  flag = "drift",
+  title = "Drift"
+)
+```
+
+</details>
+
+<details>
+<summary>Spec: `outside of sensor specification range`</summary>
+
+Flags values outside the manufacturer's specified range for the sensor.
+
+<!-- TODO: describe why this example is useful -->
+
+```{r spec, eval = FALSE}
+plot_flag_example(
+  flagged_2025,
+  sites = "TODO",
+  parameters = "TODO",
+  start_dt = "TODO",
+  end_dt = "TODO",
+  flag = "outside of sensor specification range",
+  title = "Outside of sensor specification range"
+)
+```
+
+</details>
+
+<details>
+<summary>Seasonal: `outside of seasonal range`, `slope violation`</summary>
+
+Flags values outside the site's historical 1st–99th percentile for the season,
+and unusually steep changes between readings.
+
+<!-- TODO: describe why this example is useful -->
+
+```{r seasonal, eval = FALSE}
+plot_flag_example(
+  flagged_2025,
+  sites = "TODO",
+  parameters = "TODO",
+  start_dt = "TODO",
+  end_dt = "TODO",
+  flag = c("outside of seasonal range", "slope violation"),
+  title = "Seasonal range and slope violations"
+)
+```
+
+</details>
+
+<details>
+<summary>Intersensor check (removes `slope violation`)</summary>
+
+Not a flag. Removes slope violations that coincide with Temperature or Depth
+changes. The flagged output only shows what is left after the check, so a good
+example plots a parameter alongside Temperature or Depth during an event where
+the slope violation was removed.
+
+<!-- TODO: describe why this example is useful -->
+
+```{r intersensor, eval = FALSE}
+plot_flag_example(
+  flagged_2025,
+  sites = "TODO",
+  parameters = c("TODO", "Depth"),
+  start_dt = "TODO",
+  end_dt = "TODO",
+  flag = "slope violation",
+  title = "Intersensor check"
+)
+```
+
+</details>
+
+<details>
+<summary>Frozen: `frozen`</summary>
+
+Flags every parameter at a site when water temperature is at or below 0 °C.
+
+<!-- TODO: describe why this example is useful -->
+
+```{r frozen, eval = FALSE}
+plot_flag_example(
+  flagged_2025,
+  sites = "TODO",
+  parameters = c("Temperature", "TODO"),
+  start_dt = "TODO",
+  end_dt = "TODO",
+  flag = "frozen",
+  title = "Frozen"
+)
+```
+
+</details>
+
+<details>
+<summary>Unsubmerged: `sonde unsubmerged`</summary>
+
+Flags every parameter at a site when depth is at or below 0 and/or specific
+conductivity is at or below 10 µS/cm. These examples use
+`method = "depth_sc"`.
+
+<!-- TODO: describe why this example is useful -->
+
+```{r unsubmerged, eval = FALSE}
+plot_flag_example(
+  flagged_2025,
+  sites = "TODO",
+  parameters = c("Depth", "Specific Conductivity"),
+  start_dt = "TODO",
+  end_dt = "TODO",
+  flag = "sonde unsubmerged",
+  title = "Sonde unsubmerged"
+)
+```
+
+</details>
+
+<details>
+<summary>Malfunction: `reported sensor malfunction` and others</summary>
+
+Flags periods that field staff reported as malfunctions. This flag is written
+to the `mal_flag` column. The example data have no malfunction records, so this
+example needs `malfunction_records` passed to `apply_qaqc_flags()` first.
+
+<!-- TODO: describe why this example is useful -->
+
+```{r malfunction, eval = FALSE}
+plot_flag_example(
+  flagged_2025,
+  sites = "TODO",
+  parameters = "TODO",
+  start_dt = "TODO",
+  end_dt = "TODO",
+  flag = "reported sensor malfunction",
+  title = "Reported sensor malfunction"
+)
+```
+
+</details>
+
+# After the orchestrator
+
+These run on the output of `apply_qaqc_flags()` and write to `auto_flag`. To
+show them, run `network_check()` (and `add_suspect_flag()`) on the flagged list
+first, as in the *Applying QAQC Flags* vignette.
+
+<details>
+<summary>Network check (removes flags shared with upstream/downstream sites)</summary>
+
+<!-- TODO: describe why this example is useful -->
+
+```{r network, eval = FALSE}
+plot_flag_example(
+  network_checked_2025,
+  sites = c("TODO upstream", "TODO", "TODO downstream"),
+  parameters = "TODO",
+  start_dt = "TODO",
+  end_dt = "TODO",
+  flag = "TODO",
+  title = "Network check"
+)
+```
+
+</details>
+
+<details>
+<summary>Suspect: `suspect data`</summary>
+
+<!-- TODO: describe why this example is useful -->
+
+```{r suspect, eval = FALSE}
+plot_flag_example(
+  network_checked_2025,
+  sites = "TODO",
+  parameters = "TODO",
+  start_dt = "TODO",
+  end_dt = "TODO",
+  flag = "suspect data",
+  title = "Suspect data"
+)
+```
+
+</details>

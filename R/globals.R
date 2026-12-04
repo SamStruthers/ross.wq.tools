@@ -21,5 +21,7 @@ utils::globalVariables(c(
   "enddate", "flag", "front1", "gps", "month", "other_which_sensor_malfunction",
   "parameter", "parameterId", "ph_junction_replaced", "photos_downloaded",
   "photos_downloaded_other", "site", "sonde_moved", "startdate", "timezone", 
-  "unitId", "value", "year"
+  "unitId", "value", "year",
+  # plot_flag_example()
+  "DT_plot", "status", "units"
 ))

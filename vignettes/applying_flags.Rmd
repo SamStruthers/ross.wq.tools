@@ -1,0 +1,608 @@
+---
+title: "Applying QAQC Flags"
+author: "Radical Open Science Syndicate"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+    toc_depth: 2
+vignette: >
+  %\VignetteIndexEntry{Applying QAQC Flags}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  eval = FALSE,
+  echo = TRUE
+)
+#Installing and loading all packages
+invisible(
+  lapply(c(
+    "tidyverse", # Data manipulation
+    "janitor", # Clean dirty data
+    "lubridate", # Date-Time Manipulation
+    "rvest", # HTML Retrieval and Manipulation
+    "readxl", # Reading excel files
+    "here", # Easy, cross platform file referencing
+    "ggplot2", # Plotting libraries
+    "ggpubr",
+    "plotly",
+    "devtools", # For downloading GitHub packages
+    "remotes",
+    "yaml",
+    "arrow", # reading parquet files
+    "groupdata2"
+  ),
+  function(x) {
+    if (x %in% installed.packages()) {
+      suppressMessages({
+        library(x, character.only = TRUE)
+      })
+    } else {
+      suppressMessages({
+        install.packages(x)
+        library(x, character.only = TRUE)
+      })
+    }
+  })
+)
+
+load_all()
+```
+
+```{css, echo = FALSE}
+/* Collapsible sections */
+details {
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  padding: 0.25em 0.75em;
+  margin: 1em 0;
+}
+summary {
+  cursor: pointer;
+  font-weight: bold;
+  padding: 0.25em 0;
+}
+details[open] > summary {
+  border-bottom: 1px solid #eee;
+  margin-bottom: 0.5em;
+}
+/* Let wide tables scroll sideways instead of squashing */
+details table {
+  display: block;
+  overflow-x: auto;
+  font-size: 0.85em;
+}
+details table td, details table th {
+  vertical-align: top;
+  min-width: 8em;
+}
+/* Table of contents */
+#TOC {
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  padding: 0.5em 1em;
+}
+```
+
+# Overview
+
+The {ross.wq.tools} package was primarily designed to clean high-frequency sensor data from In-Situ Inc multi-parameter sondes. These sondes are equipped with various sensors and due to environmental conditions, user error and sensor error, require quality control cleaning to improve data quality prior to analysis. Many functions are specific to the sensors and issues encountered by the ROSS group at CSU but may have applicability to other water quality sensor applications.
+
+While flags can be applied in various ways (see "Using the Package in RStudio" Vignette), we have also created an orchestrator function to apply quality control flags in a simpler manner and streamline your processing code. This function ("apply_qaqc_flags") applies quality control flags in two stages:
+
+1.  **Single site-parameter flags.** Each flag looks at one site's record of one parameter (for example, `udall-Turbidity`).
+2.  **Site-level (inter-parameter) flags.** These look at every parameter at a site at once. For example, temperature at or below 0 °C flags *every* parameter at that site as `frozen`.
+
+The orchestrator's output is shaped so it goes straight into `network_check()`.
+
+**Network-level checks.** `network_check()` compares a site with its upstream and downstream neighbours and removes flags that look like real events. `add_suspect_flag()` then runs on the network-checked result.
+
+# Flag reference
+
+## What each flag does
+
+<details open>
+
+<summary>Flag descriptions table</summary>
+
+| Flag key | Flag text added | What it does | Function |
+|------------------|------------------|------------------|------------------|
+| `field_notes` | `sonde not employed`, `site visit`, `sv window` | Marks periods when the sonde was out of the water, the timestamp of each field visit, and a window from 15 minutes before to 60 minutes after each visit, when data are disturbed by handling. | `add_field_flag()` |
+| `missing` | `missing data` | Marks timestamps where `mean` is `NA` (gaps in the record). | `add_na_flag()` |
+| `repeat` | `repeated value` | Flags a reading identical to the reading before or after it, a sign of a stuck sensor or transmission problem. | `add_repeat_flag()` |
+| `depth_shift` | `sonde moved` (written to a separate `depth_change` column) | Marks timestamps when the sonde was physically moved in its housing, which causes depth step changes unrelated to the stream. | `add_depth_shift_flag()` |
+| `drift` | `drift` | Turbidity and Chl-a only. Fits linear models over rolling 1-day and 3-day windows; flags periods where an upward trend has R² ≥ 0.5 on average for a day (typical of biofouling). Windows are reset at each site visit, because cleaning stops fouling. | `add_drift_flag()` |
+| `spec` | `outside of sensor specification range` | Flags values below the manufacturer's minimum or above the maximum for that sensor. | `add_spec_flag()` |
+| `seasonal` | `outside of seasonal range`, `slope violation` | Flags values outside the site's historical 1st–99th percentile for that season, and changes between readings steeper than the historical 1st/99th percentile slope. | `add_seasonal_flag()` |
+| *(always run)* intersensor check | *removes* `slope violation` | Not a flag. Removes `slope violation` from Temperature and Depth, and from other parameters when Temperature or Depth also jumped within ±15 min, since a shared jump is probably a real event. The orchestrator always runs it. | `intersensor_check()` |
+| `frozen` | `frozen` | Flags **every parameter** at a site when water temperature is ≤ 0 °C. | `add_frozen_flag()` |
+| `unsubmerged` | `sonde unsubmerged` | Flags **every parameter** at a site when the sonde appears to be out of the water: depth ≤ 0, specific conductivity ≤ 10 µS/cm, or either, depending on `method`. | `add_unsubmerged_flag()` |
+| `malfunction` | `reported sonde burial`, `reported sensor biofouling`, `reported depth calibration malfunction`, `reported sonde unsubmerged`, `reported sensor malfunction` (written to a separate `mal_flag` column) | Flags periods that field staff reported as malfunctions, sorted into categories by keywords in the notes. A record with no parameter applies to the whole sonde. ORP also receives pH malfunctions. | `add_malfunction_flag()` |
+| *(after network check)* `suspect` | `suspect data` | Runs on `auto_flag`. Flags unflagged points where ≥ 50% of a 2-hour window is flagged, and isolated points where ≥ 8/9 of a 2-hour window is missing. | `add_suspect_flag()` |
+| *(separate step)* network | *removes flags* | Removes flags (other than sensor-condition flags such as drift, burial and site visits) when the upstream or downstream site has the same flag within ±2 hours. | `network_check()` |
+
+</details>
+
+**Not yet in the orchestrator.** `find_do_noise()` (`DO interference`, `Possible burial` on DO) and `add_burial_flag()` (copies `Possible burial` to every parameter at a site). Juan is currently updating this code and will be added to `apply_qaqc_flags()` later.
+
+## What each flag needs
+
+"Site parameters" means the parameters that must exist **at the same site** for the flag to work. "Columns" are created by earlier steps; the orchestrator will create them for you. "External inputs" are things the user has to supply.
+
+<details open>
+
+<summary>Flag requirements table</summary>
+
+| Flag key | Applies to | Site parameters needed | Columns needed (created by) | External inputs | Options | What happens today if a requirement is missing |
+|-----------|-----------|---------|--------------|-----------|-----------|-----------|
+| `field_notes` | All parameters | none | `sonde_employed`, `last_site_visit` (`add_field_notes()`) | `field_notes` (from `grab_mWater_sensor_notes()` or `load_old_field_notes()`) | none | Errors if columns are missing. **If field notes have no rows for a site, the whole site is flagged `sonde not employed`.** |
+| `missing` | All parameters | none | `mean` | none | none | Always available. |
+| `repeat` | All parameters | none | `front1`, `back1` (`generate_summary_statistics()`) | none | none | Errors if columns are missing. |
+| `depth_shift` | All parameters | none | `sonde_moved` (`add_field_notes()`) when `post2024 = TRUE` | `field_notes` (`post2024 = TRUE`) or `level_shift_table` (`post2024 = FALSE`) | `post2024`: `TRUE` / `FALSE` | Errors if `sonde_moved` is missing. |
+| `drift` | Turbidity, Chl-a Fluorescence | Turbidity or Chl-a | `DT_round`, `flag` | none (works better when `field_notes` runs first so windows reset at visits) | none | Returns data unchanged for other parameters. Note: the documentation lists FDOM, but the code currently skips it. |
+| `spec` | Parameters listed in the spec file | none | `mean` | `spec_table` (package default: `inst/qaqc_files/sensor_spec_thresholds.yml`) | none | Errors if the parameter is not in the spec file. |
+| `seasonal` | Site-parameters in the threshold table | none | `season`, `slope_ahead`, `slope_behind` (`generate_summary_statistics()`) | `threshold_table` (from `make_threshold_table()`, see the *Creating Thresholds* vignette) | none | **Silently adds no flags** if the site-parameter or season is not in the table. |
+| intersensor check | All parameters at a site | Temperature and Depth | `DT_join`, `flag` | none | none (always run) | Only checks against whichever of Temperature/Depth is present; does nothing if neither is. The orchestrator warns when either is missing. |
+| `frozen` | All parameters at a site | Temperature | `DT_join` | none | none | Silently adds no flags if Temperature is missing. |
+| `unsubmerged` | All parameters at a site | `depth`: Depth. `sc`: Specific Conductivity. `depth_sc`: both. | `DT_join` | none | `method`: `depth` (function default), `depth_sc` (recommended in docs), `sc` | Silently adds no flags if the needed parameter is missing. |
+| `malfunction` | All parameters | none | `DT_round` (UTC) | `malfunction_records` (from `grab_mWater_malfunction_notes()`) | none | Errors if records are missing. |
+
+</details>
+
+# The orchestrator: `apply_qaqc_flags()`
+
+## What it does
+
+1.  **Check the input.** It accepts either one data frame (for example the example data below, after renaming its columns) or the named list of site-parameter data frames produced by `munge_api_data()` → `tidy_api_data()`. Every site-parameter must have the columns `DT_round`, `site`, `parameter`, `units` and `mean`, with one row per `data_interval` and no gaps. If a site-parameter fails this check, the function stops, names the site-parameters that failed, and tells the user to run them through `tidy_api_data(summarize_interval = data_interval)` first. Cleaning the API data (removing VuLink rows, fixing site names, and so on) is left to the user.
+2.  **Standardise.** It converts `DT_round` to UTC, adds `DT_join` and `flag`, splits the data into site-parameter data frames, joins field notes, and runs `generate_summary_statistics()`. If the field notes have no `DT_join` or `last_site_visit` column, they are created from `DT_round`.
+3.  **Parse the flag string.** `"field_notes,missing,repeat"` or `"all"`. Flags always run in the package's fixed order (shown below), whatever order they are typed in.
+4.  **Check requirements.** For every selected flag and every site-parameter, it checks the tables above and prints a short summary (the same one `check_flag_requirements()` prints).
+5.  **Resolve decisions.** For each flag that is unavailable somewhere, or that needs an option, the value comes from (in order of priority):
+    1.  arguments passed directly (`flag_options = list(...)`),
+    2.  a decisions file or tibble (`decisions = ...`),
+    3.  an interactive prompt (only in an interactive R session).
+6.  **Apply flags** in order, skipping flags for site-parameters where the user chose to proceed without them. The intersensor check always runs; if a site has no Temperature or no Depth, the function warns that the check is partial or skipped there.
+7.  **Return** a named list of site-parameter data frames (`"udall-Turbidity"`, …), the same shape `network_check()` already expects. The decisions and the requirements report are attached to the result (`flag_decisions()`, `flag_report()`), and the decisions can be saved to a CSV to replay the run.
+
+The order flags are applied in, (matching the *Using the Package* vignette):
+
+```         
+per site-parameter:  field_notes → missing → repeat → depth_shift → drift → spec → seasonal
+per site:            frozen → intersensor check (always) → unsubmerged
+per site-parameter:  malfunction
+
+data returned here
+
+user runs:           network_check() → tidy_flag_column() → add_suspect_flag()
+```
+
+## Arguments
+
+```{r}
+# apply_qaqc_flags(
+#   sensor_data,                 # data frame, or named list of site-parameter data frames
+#   flags = "all",               # "field_notes,missing,repeat,..." or "all"
+#   data_interval = "15 minutes",# expected time step; used to check the input is regular
+#   field_notes = NULL,          # grab_mWater_sensor_notes() output
+#   malfunction_records = NULL,  # grab_mWater_malfunction_notes() output
+#   spec_table = NULL,           # tibble or path to .csv/.xlsx/.parquet/.yml; NULL uses the package default
+#   threshold_table = NULL,      # tibble or path to .csv/.xlsx/.parquet
+#   level_shift_table = NULL,    # only needed for depth_shift with post2024 = FALSE, otherwise supplied by field notes
+#   flag_options = NULL,         # e.g. list(unsubmerged = list(method = "depth_sc"))
+#   decisions = NULL,            # tibble or path to a decisions .csv
+#   save_decisions = NULL,       # path to write the decisions .csv used in this run
+#   on_missing = c("prompt", "skip", "error"), #If a flag is missing an input or decision, how should you proceed?
+#   parallel = FALSE             # TRUE flags site-parameters in parallel; set a future::plan() first
+# )
+```
+
+`on_missing` controls what happens when a decision has no answer: `"prompt"` asks (and falls back to `"error"` when R is not interactive, for example in a scheduled job), `"skip"` proceeds without the flag and records that, and `"error"` stops and lists every unresolved decision at once.
+
+`spec_table` and `threshold_table` can be a data frame or tibble, or the path to a CSV, Excel (`.xlsx`/`.xls`, first sheet) or parquet file. A spec table needs the columns `parameter`, `min` and `max`; the package's YAML format (or a list in the same shape) still works too. A threshold table needs the columns written by `make_threshold_table()`.
+
+Helpers that come with it:
+
+- `flag_catalog()` returns the reference tables above as a tibble, so the list of flag keys is always available from the console.
+- `check_flag_requirements()` takes the same arguments and returns the requirements report **without** applying any flags or asking anything. This is a dry run.
+- `flag_decisions()` and `flag_report()` return the decisions and the requirements report attached to the output of `apply_qaqc_flags()`.
+
+## Decisions file format
+
+Every choice is one row. `site` and `parameter` can be `all`. A more specific row wins over a general one, so a network-wide default can have per-site exceptions. Skipping a flag is recorded as `argument = apply, value = FALSE`. This is the file saved by the first example below:
+
+```         
+flag,site,parameter,argument,value,source
+depth_shift,all,all,post2024,TRUE,default
+malfunction,all,all,apply,FALSE,prompt
+seasonal,cottonwood,Chl-a Fluorescence,apply,FALSE,prompt
+seasonal,cottonwood,FDOM Fluorescence,apply,FALSE,prompt
+seasonal,pbr,all,apply,FALSE,prompt
+seasonal,riverbluffs,FDOM Fluorescence,apply,FALSE,prompt
+seasonal,riverbluffs,Turbidity,apply,FALSE,prompt
+unsubmerged,all,all,method,depth_sc,prompt
+```
+
+`source` records where each value came from (`flag_options`, `file`, `prompt` or `default`). It is written out but ignored when the file is read back in.
+
+# Example data
+
+## Source
+
+The examples use a subset of the CSU ROSS high-frequency water quality sensor dataset, published on HydroShare:
+
+> Struthers, S., Willi, K., De La Torre, J., Ross, M. R. (2026). CSU ROSS High-Frequency Water Quality Sensor Dataset, HydroShare, <https://doi.org/10.4211/hs.521e317e189e498581d0aaa08c3f32bc>
+
+The full dataset covers 2019–2025 for every CSU ROSS site. To keep the example small, `inst/orchestrator_example/` holds only the 2024 and 2025 sensor data and field notes for seven sites on the Cache la Poudre and its tributaries: `pfal`, `pbr`, `lbea`, `bellvue`, `cottonwood`, `elc` and `riverbluffs`. `lbea` was only deployed in 2024 and `pbr` only in 2025, so each year has six of the seven sites.
+
+## How the subset was made
+
+The code below downloads each year's `CSU_ROSS_<year>_raw.parquet` and `CSU_ROSS_sensor_field_notes_<year>.csv` from HydroShare, then keeps only the seven sites, trims to relevant columns needed for the example, and writes the results to the `inst/orchestrator_example/` directory.
+```{r}
+# library(dplyr)
+# library(arrow)
+# library(readr)
+
+# hydroshare_url <- "https://www.hydroshare.org/resource/521e317e189e498581d0aaa08c3f32bc/data/contents"
+# out_dir <- "inst/orchestrator_example"
+# years <- c(2024, 2025)
+# sites <- c("pfal", "pbr", "lbea", "bellvue", "cottonwood", "elc", "riverbluffs")
+
+# download_dir <- file.path(tempdir(), "csu_ross_hydroshare")
+# dir.create(download_dir, showWarnings = FALSE, recursive = TRUE)
+# dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+# download_hydroshare_file <- function(year, file_name) {
+#   dest <- file.path(download_dir, file_name)
+#   if (!file.exists(dest)) {
+#     download.file(file.path(hydroshare_url, year, file_name), dest, mode = "wb")
+#   }
+#   dest
+# }
+
+# for (year in years) {
+#   # Sensor data: keep the 7 sites and the columns the vignette uses
+#   raw_file <- download_hydroshare_file(year, paste0("CSU_ROSS_", year, "_raw.parquet"))
+#   read_parquet(raw_file,
+#                col_select = c("DateTime_UTC", "site", "parameter", "units", "value_raw")) %>%
+#     filter(site %in% sites) %>%
+#     write_parquet(file.path(out_dir, paste0("CSU_ROSS_", year, "_raw_subset.parquet")))
+
+#   # Field notes: keep the 7 sites; read every column as text so values are
+#   # written back exactly as published
+#   notes_file <- download_hydroshare_file(year, paste0("CSU_ROSS_sensor_field_notes_", year, ".csv"))
+#   read_csv(notes_file, col_types = cols(.default = col_character())) %>%
+#     filter(site %in% sites) %>%
+#     write_csv(file.path(out_dir, paste0("CSU_ROSS_sensor_field_notes_", year, "_subset.csv")),
+#               na = "NA")
+# }
+```
+
+## Preparing the data for the orchestrator
+
+Two columns in the sensor data need renaming to match the package: `DateTime_UTC` → `DT_round` and `value_raw` → `mean`. The published timestamps are already in UTC.
+
+The field notes are already in the format `grab_mWater_sensor_notes()` produces, except that the timestamp is called `DateTime_UTC`, and the `DT_join` and `last_site_visit` columns that `add_field_notes()` uses are missing. We add them here.
+
+```{r}
+library(ross.wq.tools)
+library(tidyverse)
+library(arrow)
+
+example_dir <- system.file("orchestrator_example", package = "ross.wq.tools")
+
+read_example_sensor_data <- function(year) {
+  read_parquet(file.path(example_dir, paste0("CSU_ROSS_", year, "_raw_subset.parquet"))) %>%
+    select(DT_round = DateTime_UTC, site, parameter, units, mean = value_raw)
+}
+
+read_example_field_notes <- function(year) {
+  read_csv(file.path(example_dir, paste0("CSU_ROSS_sensor_field_notes_", year, "_subset.csv")),
+           show_col_types = FALSE, guess_max = 10000) %>%
+    rename(DT_round = DateTime_UTC) %>%
+    mutate(DT_join = as.character(DT_round),
+           last_site_visit = DT_round)
+}
+
+sensor_data_2025 <- read_example_sensor_data(2025)
+field_notes_2025 <- read_example_field_notes(2025)
+
+sensor_data_2024 <- read_example_sensor_data(2024)
+field_notes_2024 <- read_example_field_notes(2024)
+
+# Seasonal thresholds shipped with the package. They use some old site names,
+# so standardise them first.
+threshold_table <- read_csv(
+  system.file("qaqc_files", "seasonal_thresholds_virridy.csv", package = "ross.wq.tools"), #TODO: Get updated seasonal thresholds from Juan
+  show_col_types = FALSE
+) %>%
+  fix_site_names()
+```
+
+## What the orchestrator will run into
+
+- **There is no malfunction records file**, so `malfunction` can't run.
+- **The threshold table doesn't cover every site-parameter.** In 2025, 13 of 52 site-parameters have no thresholds: every parameter at `pbr`, plus Chl-a and FDOM at `cottonwood` and FDOM and Turbidity at `riverbluffs`. In 2024, the same four `cottonwood` and `riverbluffs` site-parameters are missing.
+- **Bellvue has no Chl-a or FDOM sensor**, so `drift` only runs on its Turbidity. In 2024, `lbea` has no DO or pH sensor.
+- **In 2025, `cottonwood-pH` has a duplicated row** at 2025-04-25 16:45 UTC, so it fails the "one row per interval" check.
+- **The two years are processed separately.** Binding them together would leave a four-month winter gap in every site-parameter, which fails the regular interval check.
+
+# Example workflows
+
+## 1. A first run with prompts
+
+A new user flags the 2025 data with every available flag and saves their choices so they can repeat the run.
+
+```{r}
+# What flags exist?
+flag_catalog()
+
+flagged_2025 <- apply_qaqc_flags(
+  sensor_data = sensor_data_2025,
+  flags = "all",
+  data_interval = "15 minutes",
+  field_notes = field_notes_2025,
+  threshold_table = threshold_table,
+  save_decisions = "qaqc_decisions.csv"
+)
+```
+
+The input check runs first and stops on the duplicate row:
+
+<details open>
+
+<summary>Console output: input check error</summary>
+
+```         
+── Checking input ──
+
+Error:
+! Site-parameters not at a regular time step of 15 minutes (1 of 52):
+  cottonwood-pH: 1 duplicated timestamp (first at 2025-04-25 16:45:00 UTC)
+ℹ Run these through `tidy_api_data(summarize_interval = "15 minutes")`, or
+  remove the duplicate rows, then try again.
+ℹ If your data use a different time step, set `data_interval` to match.
+```
+
+</details>
+
+Here the two rows are identical, so dropping duplicates is enough:
+
+```{r}
+sensor_data_2025 <- distinct(sensor_data_2025)
+
+flagged_2025 <- apply_qaqc_flags(
+  sensor_data = sensor_data_2025,
+  flags = "all",
+  data_interval = "15 minutes",
+  field_notes = field_notes_2025,
+  threshold_table = threshold_table,
+  save_decisions = "qaqc_decisions.csv"
+)
+```
+
+This time the input passes. The function prints the requirements summary, then asks about each decision:
+
+<details>
+
+<summary>Console output: requirements summary and prompts</summary>
+
+```         
+── Checking input ──
+
+✔ 52 site-parameters, all at a regular time step of 15 minutes.
+
+── Flag requirements: 6 sites, 52 site-parameters ──
+
+Can't run anywhere:
+✖ malfunction  no `malfunction_records` supplied
+
+Decisions needed:
+ℹ unsubmerged  choose a `method` (depth, depth_sc, sc)
+
+Sites passing every requirement (3):
+  bellvue, elc, pfal
+
+Site-parameters failing a requirement (3 sites):
+  site         parameter           flag      reason
+  cottonwood   Chl-a Fluorescence  seasonal  no thresholds in `threshold_table`
+  cottonwood   FDOM Fluorescence   seasonal  no thresholds in `threshold_table`
+  pbr          all parameters (9)  seasonal  no thresholds in `threshold_table`
+  riverbluffs  FDOM Fluorescence   seasonal  no thresholds in `threshold_table`
+  riverbluffs  Turbidity           seasonal  no thresholds in `threshold_table`
+
+── unsubmerged: method ──
+
+  site         Depth  Specific Conductivity
+  bellvue      yes    yes
+  cottonwood   yes    yes
+  elc          yes    yes
+  pbr          yes    yes
+  pfal         yes    yes
+  riverbluffs  yes    yes
+Which method should `unsubmerged` use?
+
+1: depth  (available at all 6 sites)
+2: depth_sc  (available at all 6 sites; recommended)
+3: sc  (available at all 6 sites)
+4: Choose per site
+5: Skip `unsubmerged`
+
+Selection: 2
+
+── seasonal ──
+
+`seasonal` can't run at 13 site-parameters:
+  cottonwood: Chl-a Fluorescence, FDOM Fluorescence - no thresholds in `threshold_table`
+  pbr: all 9 parameters - no thresholds in `threshold_table`
+  riverbluffs: FDOM Fluorescence, Turbidity - no thresholds in `threshold_table`
+How should `seasonal` be handled?
+
+1: Proceed without `seasonal` for these 13 site-parameters
+2: Stop so I can add thresholds (see the Creating Thresholds vignette)
+
+Selection: 1
+
+── malfunction ──
+
+`malfunction` can't run: no `malfunction_records` supplied.
+How should `malfunction` be handled?
+
+1: Proceed without `malfunction` for all site-parameters
+2: Stop so I can supply `malfunction_records`
+
+Selection: 1
+✔ Decisions saved to 'qaqc_decisions.csv'
+
+── Applying flags ──
+
+ℹ Flagging bellvue (7 parameters)
+ℹ Flagging cottonwood (9 parameters)
+...
+✔ Flagged 52 site-parameters.
+```
+
+</details>
+
+Flagging the six sites takes a few minutes; `drift` is the slowest step.
+
+## 2. Supplying options directly (no prompts)
+
+A user who already knows their choices can pass them as arguments. With `on_missing = "skip"`, anything that can't run (here `malfunction` and the 13 site-parameters without thresholds) is skipped without asking, and the skip is recorded in the decisions.
+
+```{r}
+flagged_2025 <- apply_qaqc_flags(
+  sensor_data = sensor_data_2025,
+  flags = "field_notes,missing,repeat,depth_shift,drift,spec,seasonal,frozen,unsubmerged,malfunction",
+  data_interval = "15 minutes",
+  field_notes = field_notes_2025,
+  threshold_table = threshold_table,
+  flag_options = list(
+    unsubmerged = list(method = "depth_sc"),
+    depth_shift = list(post2024 = TRUE)
+  ),
+  on_missing = "skip",
+  save_decisions = "qaqc_decisions.csv"
+)
+```
+
+With HydroVu data, the input would instead come from `munge_api_data()` and `tidy_api_data()`, after the user's own clean-up (removing VuLink rows, `fix_site_names()`, and so on), as in the *Using the Package* vignette.
+
+## 3. Re-running from a saved decisions file
+
+The decisions saved from the 2025 run can be reused on the 2024 data. The 2024 data include `lbea`, which wasn't in 2025, but the saved decisions cover it: the `all` rows set the `unsubmerged` method and skip `malfunction` everywhere, and `lbea` has thresholds for all its parameters. The four 2024 site-parameters without thresholds are all among the 13 already skipped in 2025.
+
+```{r}
+flagged_2024 <- apply_qaqc_flags(
+  sensor_data = sensor_data_2024,
+  flags = "all",
+  data_interval = "15 minutes",
+  field_notes = field_notes_2024,
+  threshold_table = threshold_table,
+  decisions = "qaqc_decisions.csv",
+  on_missing = "error"   # stop if anything new needs a decision, e.g. a new site without thresholds
+)
+
+# Inspect what was decided and what could not run
+flag_decisions(flagged_2024)
+flag_report(flagged_2024)
+```
+
+## 4. Checking before running
+
+`check_flag_requirements()` keeps its printed output short:
+
+- A flag that can't run **anywhere** because an input wasn't supplied (here `malfunction`) is reported once at the top, not repeated for every site-parameter.
+- Options that still need a decision are listed next.
+- Sites where every parameter meets every requirement are listed by name only.
+- Only the site-parameters that fail a requirement are shown, one row per failure. When every parameter at a site fails the same requirement, they are collapsed into one row.
+- Everything is ordered by site name.
+
+A flag that doesn't apply to a parameter (for example `drift` on pH) is not counted as a failure.
+
+```{r}
+reqs <- check_flag_requirements(
+  sensor_data = sensor_data_2025,
+  flags = "all",
+  field_notes = field_notes_2025,
+  threshold_table = threshold_table
+)
+#> ── Flag requirements: 6 sites, 52 site-parameters ──
+#>
+#> Can't run anywhere:
+#> ✖ malfunction  no `malfunction_records` supplied
+#>
+#> Decisions needed:
+#> ℹ unsubmerged  choose a `method` (depth, depth_sc, sc)
+#>
+#> Sites passing every requirement (3):
+#>   bellvue, elc, pfal
+#>
+#> Site-parameters failing a requirement (3 sites):
+#>   site         parameter           flag      reason
+#>   cottonwood   Chl-a Fluorescence  seasonal  no thresholds in `threshold_table`
+#>   cottonwood   FDOM Fluorescence   seasonal  no thresholds in `threshold_table`
+#>   pbr          all parameters (9)  seasonal  no thresholds in `threshold_table`
+#>   riverbluffs  FDOM Fluorescence   seasonal  no thresholds in `threshold_table`
+#>   riverbluffs  Turbidity           seasonal  no thresholds in `threshold_table`
+```
+
+If `decisions` or `flag_options` are supplied, failures they already resolve are marked in a `decision` column (for example `skip (file)`).
+
+The returned object still holds the full detail (every site-parameter × flag), for users who want to filter it themselves:
+
+```{r}
+reqs$detail   # tibble: site, parameter, flag, status, reason, scope, applied, decision
+```
+
+## 5. Running in parallel
+
+With many sites, `parallel = TRUE` flags site-parameters on several R sessions at once using `furrr`. You choose the number of workers by setting a `future` plan first; `apply_qaqc_flags()` stops with a message if no parallel plan is set.
+
+```{r}
+library(future)
+plan(multisession, workers = 4)
+
+flagged_2025 <- apply_qaqc_flags(
+  sensor_data = sensor_data_2025,
+  flags = "all",
+  field_notes = field_notes_2025,
+  threshold_table = threshold_table,
+  flag_options = list(unsubmerged = list(method = "depth_sc")),
+  on_missing = "skip",
+  parallel = TRUE
+)
+#> ℹ Flagging 52 site-parameters on 4 parallel workers
+
+plan(sequential)  # close the workers when you're done
+```
+
+Only the per site-parameter flags (`field_notes` to `seasonal`) run in parallel; the site-level flags and `malfunction` run afterwards in the main session. The output is identical to `parallel = FALSE`. Starting the workers takes a few seconds, so this only pays off for large datasets (many sites or years): one site for a year (`elc`, 2025) takes about 3 s either way. Each worker gets its own copy of the data, so watch memory with large datasets.
+
+## 6. Passing the results to the network check
+
+The output is a named list of site-parameter data frames, so it goes straight into the existing network-level steps.
+
+`network_check()` compares each site with the sites just upstream and downstream of it in the site order. Because the example is a subset, only two neighbouring pairs are present (`pfal`–`pbr` and `cottonwood`–`elc`), so most sites print a message that their neighbour's data were not found and are checked against one side or neither. In 2024, `lbea` is not in the site order template, so it is skipped with a message.
+
+```{r}
+site_order_list <- load_site_order(
+  system.file("site_order_templates", "template_site_order.yml", package = "ross.wq.tools")
+)
+
+final_2025 <- flagged_2025 %>%
+  map(~ network_check(df = .x,
+                      intrasensor_flags_arg = flagged_2025,
+                      site_order_arg = site_order_list)) %>%
+  bind_rows() %>%
+  tidy_flag_column() %>%
+  split(f = list(.$site, .$parameter), sep = "-") %>%
+  map(add_suspect_flag) %>%
+  bind_rows()
+```
+
+# To do
+
+- **Seasons.** `generate_summary_statistics()` always assigns Colorado snowmelt seasons (`winter_baseflow`, `snowmelt`, `monsoon`, `fall_baseflow`) and overwrites any existing `season` column. The orchestrator uses these for now. It needs a way for users in other regions to supply their own seasons (for example a `season` column that is kept, or a `season_fun` argument), and the seasons must match those in the threshold table.
+- **DO noise and burial.** Add `find_do_noise()` and `add_burial_flag()` once they have been updated.
